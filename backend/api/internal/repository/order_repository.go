@@ -14,6 +14,14 @@ import (
 )
 
 var (
+	ErrCouponNotFound       = errors.New("coupon not found")
+	ErrCouponInactive       = errors.New("coupon is inactive")
+	ErrCouponExpired        = errors.New("coupon is expired")
+	ErrCouponNotStarted     = errors.New("coupon has not started")
+	ErrCouponMinimum        = errors.New("minimum purchase not reached")
+	ErrCouponUsageLimit     = errors.New("coupon usage limit reached")
+	ErrCouponCustomerLimit  = errors.New("customer coupon usage limit reached")
+	ErrCouponInvalid        = errors.New("invalid coupon code")
 	ErrCheckoutCartNotFound = errors.New("cart not found")
 	ErrCheckoutCartEmpty    = errors.New("cart is empty")
 	ErrCheckoutAddress      = errors.New("shipping address not found")
@@ -30,6 +38,7 @@ type CheckoutResult struct {
 	DiscountAmount int64     `json:"discount_amount"`
 	GrandTotal     int64     `json:"grand_total"`
 	CreatedAt      time.Time `json:"created_at"`
+	CouponCode     *string   `json:"coupon_code"`
 }
 
 type OrderSummary struct {
@@ -41,6 +50,7 @@ type OrderSummary struct {
 	DiscountAmount int64     `json:"discount_amount"`
 	GrandTotal     int64     `json:"grand_total"`
 	CreatedAt      time.Time `json:"created_at"`
+	CouponCode     *string   `json:"coupon_code"`
 }
 
 type OrderItemDetail struct {
@@ -108,6 +118,7 @@ func (r *OrderRepository) Checkout(
 	customerID int64,
 	addressID int64,
 	customerNote string,
+	couponCode *string,
 ) (CheckoutResult, error) {
 	var result CheckoutResult
 
@@ -166,10 +177,7 @@ func (r *OrderRepository) Checkout(
 		WHERE id = $1
 		  AND customer_id = $2
 		FOR SHARE
-	`,
-		addressID,
-		customerID,
-	).Scan(
+	`, addressID, customerID).Scan(
 		&recipientName,
 		&recipientPhone,
 		&addressLine,
@@ -266,13 +274,13 @@ func (r *OrderRepository) Checkout(
 	}
 
 	// 4. Hitung subtotal berdasarkan harga database.
-	var subtotal int64
 	const maxInt64 = int64(^uint64(0) >> 1)
+
+	var subtotal int64
 
 	for _, item := range items {
 		if item.Price < 0 ||
-			(int64(item.Quantity) > 0 &&
-				item.Price > maxInt64/int64(item.Quantity)) {
+			item.Price > maxInt64/int64(item.Quantity) {
 			return result, errors.New("invalid checkout total")
 		}
 
@@ -285,9 +293,157 @@ func (r *OrderRepository) Checkout(
 		subtotal += lineTotal
 	}
 
-	// MVP: ongkir dan diskon belum diintegrasikan.
+	// Ongkir masih nol untuk MVP.
 	const shippingCost int64 = 0
-	const discountAmount int64 = 0
+
+	var (
+		discountAmount int64
+		couponID       *int64
+		normalizedCode *string
+	)
+
+	// 5. Validasi kupon jika customer mengirim kode.
+	var code string
+
+	if couponCode != nil {
+		code = strings.ToUpper(strings.TrimSpace(*couponCode))
+	}
+
+	if code != "" {
+		var (
+			id                    int64
+			dbCode                string
+			discountType          string
+			discountValue         int64
+			minPurchase           int64
+			maxDiscount           *int64
+			usageLimit            *int64
+			usageLimitPerCustomer *int64
+			usedCount             int64
+			startsAt              time.Time
+			expiresAt             time.Time
+			isActive              bool
+			customerUsageCount    int64
+		)
+
+		// Lock baris kupon agar penggunaan bersamaan
+		// tidak melewati batas pemakaian.
+		err = tx.QueryRow(ctx, `
+			SELECT
+				id,
+				code,
+				discount_type,
+				discount_value,
+				min_purchase,
+				max_discount,
+				usage_limit,
+				usage_limit_per_customer,
+				used_count,
+				starts_at,
+				expires_at,
+				is_active
+			FROM coupons
+			WHERE UPPER(code) = $1
+			FOR UPDATE
+		`, code).Scan(
+			&id,
+			&dbCode,
+			&discountType,
+			&discountValue,
+			&minPurchase,
+			&maxDiscount,
+			&usageLimit,
+			&usageLimitPerCustomer,
+			&usedCount,
+			&startsAt,
+			&expiresAt,
+			&isActive,
+		)
+
+		if errors.Is(err, pgx.ErrNoRows) {
+			return result, ErrCouponNotFound
+		}
+		if err != nil {
+			return result, err
+		}
+
+		now := time.Now()
+
+		if !isActive {
+			return result, ErrCouponInactive
+		}
+
+		if now.Before(startsAt) {
+			return result, ErrCouponNotStarted
+		}
+
+		if !now.Before(expiresAt) {
+			return result, ErrCouponExpired
+		}
+
+		if subtotal < minPurchase {
+			return result, ErrCouponMinimum
+		}
+
+		if usageLimit != nil && usedCount >= *usageLimit {
+			return result, ErrCouponUsageLimit
+		}
+
+		if usageLimitPerCustomer != nil {
+			err = tx.QueryRow(ctx, `
+				SELECT COUNT(*)
+				FROM coupon_usages
+				WHERE coupon_id = $1
+				  AND customer_id = $2
+			`, id, customerID).Scan(&customerUsageCount)
+
+			if err != nil {
+				return result, err
+			}
+
+			if customerUsageCount >= *usageLimitPerCustomer {
+				return result, ErrCouponCustomerLimit
+			}
+		}
+
+		switch discountType {
+		case "fixed":
+			discountAmount = discountValue
+
+		case "percentage":
+			// Persentase dibatasi 100 oleh constraint migration.
+			if discountValue <= 0 || discountValue > 100 {
+				return result, ErrCouponInvalid
+			}
+
+			// Cara hitung ini menghindari overflow subtotal * persen.
+			discountAmount = (subtotal / 100) * discountValue
+			discountAmount += (subtotal % 100) * discountValue / 100
+
+			if maxDiscount != nil && discountAmount > *maxDiscount {
+				discountAmount = *maxDiscount
+			}
+
+		default:
+			return result, ErrCouponInvalid
+		}
+
+		if discountAmount < 0 {
+			return result, ErrCouponInvalid
+		}
+
+		if discountAmount > subtotal {
+			discountAmount = subtotal
+		}
+
+		couponID = &id
+		normalizedCode = &dbCode
+	}
+
+	// 6. Hitung grand total dengan pemeriksaan overflow.
+	if subtotal > maxInt64-shippingCost {
+		return result, errors.New("invalid grand total")
+	}
 
 	grandTotal := subtotal + shippingCost - discountAmount
 
@@ -295,7 +451,7 @@ func (r *OrderRepository) Checkout(
 		return result, errors.New("invalid grand total")
 	}
 
-	// 5. Generate nomor order.
+	// 7. Generate nomor order.
 	orderNumber, err := generateOrderNumber()
 	if err != nil {
 		return result, err
@@ -327,7 +483,7 @@ func (r *OrderRepository) Checkout(
 		notePtr = &note
 	}
 
-	// 6. Buat order.
+	// 8. Buat order beserta informasi kupon.
 	err = tx.QueryRow(ctx, `
 		INSERT INTO orders (
 			order_number,
@@ -337,6 +493,8 @@ func (r *OrderRepository) Checkout(
 			shipping_cost,
 			discount_amount,
 			grand_total,
+			coupon_id,
+			coupon_code,
 			recipient_name,
 			recipient_phone,
 			shipping_address,
@@ -348,7 +506,8 @@ func (r *OrderRepository) Checkout(
 		VALUES (
 			$1, $2, 'pending',
 			$3, $4, $5, $6,
-			$7, $8, $9, $10, $11, $12, $13
+			$7, $8,
+			$9, $10, $11, $12, $13, $14, $15
 		)
 		RETURNING
 			id,
@@ -358,7 +517,8 @@ func (r *OrderRepository) Checkout(
 			shipping_cost,
 			discount_amount,
 			grand_total,
-			created_at
+			created_at,
+			coupon_code
 	`,
 		orderNumber,
 		customerID,
@@ -366,6 +526,8 @@ func (r *OrderRepository) Checkout(
 		shippingCost,
 		discountAmount,
 		grandTotal,
+		couponID,
+		normalizedCode,
 		recipientName,
 		recipientPhone,
 		shippingAddress,
@@ -382,18 +544,61 @@ func (r *OrderRepository) Checkout(
 		&result.DiscountAmount,
 		&result.GrandTotal,
 		&result.CreatedAt,
+		&result.CouponCode,
 	)
 
 	if err != nil {
 		return result, err
 	}
 
-	// 7. Simpan item, kurangi stok, catat inventory.
+	// 9. Simpan penggunaan kupon dalam transaksi yang sama.
+	if couponID != nil {
+		var newUsedCount int64
+
+		err = tx.QueryRow(ctx, `
+			UPDATE coupons
+			SET
+				used_count = used_count + 1,
+				updated_at = NOW()
+			WHERE id = $1
+			  AND (
+				usage_limit IS NULL
+				OR used_count < usage_limit
+			  )
+			RETURNING used_count
+		`, *couponID).Scan(&newUsedCount)
+
+		if errors.Is(err, pgx.ErrNoRows) {
+			return result, ErrCouponUsageLimit
+		}
+		if err != nil {
+			return result, err
+		}
+
+		_, err = tx.Exec(ctx, `
+			INSERT INTO coupon_usages (
+				coupon_id,
+				customer_id,
+				order_id,
+				discount_amount
+			)
+			VALUES ($1, $2, $3, $4)
+		`,
+			*couponID,
+			customerID,
+			result.ID,
+			discountAmount,
+		)
+
+		if err != nil {
+			return result, err
+		}
+	}
+
+	// 10. Simpan item, kurangi stok, dan catat inventory.
 	for _, item := range items {
 		lineTotal := item.Price * int64(item.Quantity)
 
-		// Simpan variant_id agar stok bisa dikembalikan
-		// ke varian yang benar ketika order dibatalkan.
 		_, err = tx.Exec(ctx, `
 			INSERT INTO order_items (
 				order_id,
@@ -446,9 +651,6 @@ func (r *OrderRepository) Checkout(
 			return result, err
 		}
 
-		referenceType := "order"
-		note := "Stock deducted from checkout"
-
 		_, err = tx.Exec(ctx, `
 			INSERT INTO inventory_movements (
 				product_id,
@@ -468,9 +670,9 @@ func (r *OrderRepository) Checkout(
 			item.Quantity,
 			item.Stock,
 			stockAfter,
-			referenceType,
+			"order",
 			result.ID,
-			note,
+			"Stock deducted from checkout",
 		)
 
 		if err != nil {
@@ -478,7 +680,7 @@ func (r *OrderRepository) Checkout(
 		}
 	}
 
-	// 8. Kosongkan cart.
+	// 11. Kosongkan cart.
 	_, err = tx.Exec(ctx, `
 		DELETE FROM cart_items
 		WHERE cart_id = $1
@@ -488,7 +690,7 @@ func (r *OrderRepository) Checkout(
 		return result, err
 	}
 
-	// 9. Commit transaksi.
+	// 12. Commit seluruh transaksi.
 	if err = tx.Commit(ctx); err != nil {
 		return result, err
 	}
@@ -513,7 +715,8 @@ func (r *OrderRepository) GetCustomerOrders(
 			shipping_cost,
 			discount_amount,
 			grand_total,
-			created_at
+			created_at,
+			coupon_code
 		FROM orders
 		WHERE customer_id = $1
 		ORDER BY created_at DESC, id DESC
@@ -541,6 +744,7 @@ func (r *OrderRepository) GetCustomerOrders(
 			&order.DiscountAmount,
 			&order.GrandTotal,
 			&order.CreatedAt,
+			&order.CouponCode,
 		)
 
 		if err != nil {
@@ -574,6 +778,7 @@ func (r *OrderRepository) GetCustomerOrderDetail(
 			discount_amount,
 			grand_total,
 			created_at,
+			coupon_code,
 			recipient_name,
 			recipient_phone,
 			shipping_address,
@@ -600,6 +805,7 @@ func (r *OrderRepository) GetCustomerOrderDetail(
 		&order.DiscountAmount,
 		&order.GrandTotal,
 		&order.CreatedAt,
+		&order.CouponCode,
 		&order.RecipientName,
 		&order.RecipientPhone,
 		&order.ShippingAddress,

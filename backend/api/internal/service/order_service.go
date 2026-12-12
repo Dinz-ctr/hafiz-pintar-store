@@ -10,20 +10,12 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// =========================================
-// ORDER ERRORS
-// =========================================
-
 var (
 	ErrInvalidCustomer   = errors.New("invalid customer")
 	ErrInvalidOrderID    = errors.New("invalid order ID")
 	ErrOrderNotFound     = errors.New("order not found")
 	ErrInvalidPagination = errors.New("invalid pagination")
 )
-
-// =========================================
-// ORDER SERVICE
-// =========================================
 
 type OrderService struct {
 	orderRepo *repository.OrderRepository
@@ -37,17 +29,13 @@ func NewOrderService(
 	}
 }
 
-// =========================================
-// CHECKOUT
-// =========================================
-
 func (s *OrderService) Checkout(
 	ctx context.Context,
 	customerID int64,
 	addressID int64,
 	customerNote string,
+	couponCode *string,
 ) (repository.CheckoutResult, error) {
-
 	if customerID <= 0 {
 		return repository.CheckoutResult{}, ErrInvalidCustomer
 	}
@@ -58,17 +46,25 @@ func (s *OrderService) Checkout(
 
 	customerNote = strings.TrimSpace(customerNote)
 
+	// Normalisasi kode kupon.
+	if couponCode != nil {
+		code := strings.ToUpper(strings.TrimSpace(*couponCode))
+
+		if code == "" {
+			couponCode = nil
+		} else {
+			couponCode = &code
+		}
+	}
+
 	return s.orderRepo.Checkout(
 		ctx,
 		customerID,
 		addressID,
 		customerNote,
+		couponCode,
 	)
 }
-
-// =========================================
-// GET CUSTOMER ORDER HISTORY
-// =========================================
 
 func (s *OrderService) GetCustomerOrders(
 	ctx context.Context,
@@ -76,7 +72,6 @@ func (s *OrderService) GetCustomerOrders(
 	page int32,
 	limit int32,
 ) ([]repository.OrderSummary, error) {
-
 	if customerID <= 0 {
 		return nil, ErrInvalidCustomer
 	}
@@ -89,7 +84,6 @@ func (s *OrderService) GetCustomerOrders(
 		limit = 10
 	}
 
-	// Batasi jumlah data per halaman.
 	if limit > 100 {
 		limit = 100
 	}
@@ -110,16 +104,11 @@ func (s *OrderService) GetCustomerOrders(
 	return orders, nil
 }
 
-// =========================================
-// GET CUSTOMER ORDER DETAIL
-// =========================================
-
 func (s *OrderService) GetCustomerOrderDetail(
 	ctx context.Context,
 	customerID int64,
 	orderID int64,
 ) (repository.OrderDetail, error) {
-
 	if customerID <= 0 {
 		return repository.OrderDetail{}, ErrInvalidCustomer
 	}

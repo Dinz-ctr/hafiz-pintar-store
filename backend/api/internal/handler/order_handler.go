@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"hafiz-pintar-store/backend/api/internal/repository"
 	"hafiz-pintar-store/backend/api/internal/service"
@@ -27,6 +28,7 @@ func NewOrderHandler(svc *service.OrderService) *OrderHandler {
 type CheckoutRequest struct {
 	AddressID    int64  `json:"address_id"`
 	CustomerNote string `json:"customer_note"`
+	CouponCode   string `json:"coupon_code"`
 }
 
 // =========================================
@@ -98,6 +100,62 @@ func orderError(w http.ResponseWriter, err error) {
 			"product or variant is unavailable",
 		)
 
+	case errors.Is(err, repository.ErrCouponNotFound):
+		customerError(
+			w,
+			http.StatusNotFound,
+			"coupon not found",
+		)
+
+	case errors.Is(err, repository.ErrCouponInactive):
+		customerError(
+			w,
+			http.StatusBadRequest,
+			"coupon is inactive",
+		)
+
+	case errors.Is(err, repository.ErrCouponExpired):
+		customerError(
+			w,
+			http.StatusBadRequest,
+			"coupon has expired",
+		)
+
+	case errors.Is(err, repository.ErrCouponNotStarted):
+		customerError(
+			w,
+			http.StatusBadRequest,
+			"coupon is not active yet",
+		)
+
+	case errors.Is(err, repository.ErrCouponMinimum):
+		customerError(
+			w,
+			http.StatusBadRequest,
+			"minimum purchase not reached",
+		)
+
+	case errors.Is(err, repository.ErrCouponUsageLimit):
+		customerError(
+			w,
+			http.StatusConflict,
+			"coupon usage limit reached",
+		)
+
+	case errors.Is(err, repository.ErrCouponCustomerLimit):
+		customerError(
+			w,
+			http.StatusConflict,
+			"customer coupon usage limit reached",
+		)
+
+	case errors.Is(err, repository.ErrCouponInvalid):
+		customerError(
+			w,
+			http.StatusBadRequest,
+			"invalid coupon",
+		)
+
 	default:
 		log.Printf("Order operation failed: %v", err)
 
@@ -147,11 +205,19 @@ func (h *OrderHandler) Checkout(
 		return
 	}
 
+	var couponCode *string
+
+	if code := strings.TrimSpace(input.CouponCode); code != "" {
+		normalizedCode := strings.ToUpper(code)
+		couponCode = &normalizedCode
+	}
+
 	order, err := h.service.Checkout(
 		r.Context(),
 		customerID,
 		input.AddressID,
 		input.CustomerNote,
+		couponCode,
 	)
 
 	if err != nil {
@@ -170,9 +236,7 @@ func (h *OrderHandler) Checkout(
 // =========================================
 
 // GET /api/v1/orders
-//
-// Query parameters:
-// ?page=1&limit=10
+// Query parameters: ?page=1&limit=10
 func (h *OrderHandler) GetCustomerOrders(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -191,13 +255,11 @@ func (h *OrderHandler) GetCustomerOrders(
 		return
 	}
 
-	// Default pagination.
 	page := int64(1)
 	limit := int64(10)
 
 	query := r.URL.Query()
 
-	// Ambil page dari query parameter.
 	if value := query.Get("page"); value != "" {
 		parsed, err := strconv.ParseInt(value, 10, 32)
 
@@ -213,7 +275,6 @@ func (h *OrderHandler) GetCustomerOrders(
 		page = parsed
 	}
 
-	// Ambil limit dari query parameter.
 	if value := query.Get("limit"); value != "" {
 		parsed, err := strconv.ParseInt(value, 10, 32)
 
@@ -278,7 +339,6 @@ func (h *OrderHandler) GetCustomerOrderDetail(
 		return
 	}
 
-	// Ambil ID order dari URL.
 	orderIDValue := r.PathValue("id")
 
 	orderID, err := strconv.ParseInt(orderIDValue, 10, 64)

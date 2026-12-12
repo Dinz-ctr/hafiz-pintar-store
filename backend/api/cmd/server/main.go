@@ -293,6 +293,21 @@ func main() {
 	log.Println("Admin payment layers initialized successfully")
 
 	// =========================================
+	// INITIALIZE ADMIN COUPON LAYERS
+	// =========================================
+
+	adminCouponRepo := repository.NewAdminCouponRepository(pool)
+
+	adminCouponService := service.NewAdminCouponService(
+		adminCouponRepo,
+	)
+
+	adminCouponHandler := handler.NewAdminCouponHandler(
+		adminCouponService,
+	)
+
+	log.Println("Admin coupon layers initialized successfully")
+	// =========================================
 	// 17. INITIALIZE HTTP ROUTER
 	// =========================================
 
@@ -689,6 +704,59 @@ func main() {
 
 	log.Println("Admin payment routes registered successfully")
 
+	// =========================================
+	// ADMIN COUPON ENDPOINTS
+	// =========================================
+
+	// GET /api/v1/admin/coupons
+	mux.Handle(
+		"GET /api/v1/admin/coupons",
+		handler.AdminJWTAuth(
+			http.HandlerFunc(adminCouponHandler.List),
+		),
+	)
+
+	// GET /api/v1/admin/coupons/{id}
+	mux.Handle(
+		"GET /api/v1/admin/coupons/{id}",
+		handler.AdminJWTAuth(
+			http.HandlerFunc(adminCouponHandler.GetByID),
+		),
+	)
+
+	// POST /api/v1/admin/coupons
+	mux.Handle(
+		"POST /api/v1/admin/coupons",
+		handler.AdminJWTAuth(
+			http.HandlerFunc(adminCouponHandler.Create),
+		),
+	)
+
+	// PUT /api/v1/admin/coupons/{id}
+	mux.Handle(
+		"PUT /api/v1/admin/coupons/{id}",
+		handler.AdminJWTAuth(
+			http.HandlerFunc(adminCouponHandler.Update),
+		),
+	)
+
+	// PATCH /api/v1/admin/coupons/{id}/status
+	mux.Handle(
+		"PATCH /api/v1/admin/coupons/{id}/status",
+		handler.AdminJWTAuth(
+			http.HandlerFunc(adminCouponHandler.UpdateStatus),
+		),
+	)
+
+	// DELETE /api/v1/admin/coupons/{id}
+	mux.Handle(
+		"DELETE /api/v1/admin/coupons/{id}",
+		handler.AdminJWTAuth(
+			http.HandlerFunc(adminCouponHandler.Archive),
+		),
+	)
+
+	log.Println("Admin coupon routes registered successfully")
 	// =========================================
 	// 32. INITIALIZE HTTP SERVER
 	// =========================================
